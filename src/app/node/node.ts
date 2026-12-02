@@ -3,7 +3,20 @@ import { ChangeDetectorRef, Component, DestroyRef, inject, NgZone, OnInit } from
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { interval } from 'rxjs';
 
-type Heading = 'up' | 'right' | 'down' | 'left';
+type Heading = 'N' | 'E' | 'S' | 'O';
+
+interface MapNode {
+  id: number;
+  x: number;
+  y: number;
+}
+
+interface MapEdge {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
 
 interface RobotStatus {
   connected: boolean;
@@ -25,19 +38,52 @@ interface MoveResult {
   styleUrl: './node.css',
 })
 export class Node implements OnInit {
-  readonly nodes = Array.from({ length: 12 }, (_, index) => index + 1);
-  readonly headings: Heading[] = ['up', 'right', 'down', 'left'];
+  readonly nodes: MapNode[] = [
+    { id: 2, x: 10, y: 16.67 },
+    { id: 1, x: 32.86, y: 16.67 },
+    { id: 12, x: 67.14, y: 16.67 },
+    { id: 11, x: 90, y: 16.67 },
+    { id: 3, x: 10, y: 50 },
+    { id: 6, x: 32.86, y: 50 },
+    { id: 8, x: 67.14, y: 50 },
+    { id: 10, x: 90, y: 50 },
+    { id: 4, x: 10, y: 83.33 },
+    { id: 5, x: 32.86, y: 83.33 },
+    { id: 0, x: 50, y: 83.33 },
+    { id: 7, x: 67.14, y: 83.33 },
+    { id: 9, x: 90, y: 83.33 },
+  ];
+  readonly edges: MapEdge[] = [
+    { x1: 10, y1: 16.67, x2: 32.86, y2: 16.67 },
+    { x1: 32.86, y1: 16.67, x2: 67.14, y2: 16.67 },
+    { x1: 67.14, y1: 16.67, x2: 90, y2: 16.67 },
+    { x1: 10, y1: 50, x2: 32.86, y2: 50 },
+    { x1: 32.86, y1: 50, x2: 67.14, y2: 50 },
+    { x1: 67.14, y1: 50, x2: 90, y2: 50 },
+    { x1: 10, y1: 83.33, x2: 32.86, y2: 83.33 },
+    { x1: 32.86, y1: 83.33, x2: 67.14, y2: 83.33 },
+    { x1: 67.14, y1: 83.33, x2: 90, y2: 83.33 },
+    { x1: 10, y1: 16.67, x2: 10, y2: 50 },
+    { x1: 10, y1: 50, x2: 10, y2: 83.33 },
+    { x1: 32.86, y1: 16.67, x2: 32.86, y2: 50 },
+    { x1: 32.86, y1: 50, x2: 32.86, y2: 83.33 },
+    { x1: 67.14, y1: 16.67, x2: 67.14, y2: 50 },
+    { x1: 67.14, y1: 50, x2: 67.14, y2: 83.33 },
+    { x1: 90, y1: 16.67, x2: 90, y2: 50 },
+    { x1: 90, y1: 50, x2: 90, y2: 83.33 },
+  ];
+  readonly headings: Heading[] = ['N', 'E', 'S', 'O'];
   readonly statusEndpoint = '/api/robot/status';
   readonly moveEndpoint = '/api/robot/move';
 
   startNode: number | null = null;
   destinationNode: number | null = null;
-  heading: Heading = 'up';
+  heading: Heading = 'N';
   robotNode: number | null = null;
   robotHeading: Heading | null = null;
   robotConnected = false;
   isSending = false;
-  statusMessage = 'Sélectionnez le nœud de départ sur la carte.';
+  statusMessage = 'Sélectionnez le nœud de départ sur le circuit.';
   errorMessage: string | null = null;
   connectionError: string | null = null;
 
@@ -70,8 +116,14 @@ export class Node implements OnInit {
       return;
     }
 
+    if (node === 0 || node === this.startNode) {
+      this.errorMessage =
+        node === 0 ? 'Le nœud 0 est réservé au départ.' : 'Le départ et l’arrivée doivent être différents.';
+      return;
+    }
+
     this.destinationNode = node;
-    this.statusMessage = `Arrivée sélectionnée : nœud ${node}. Prêt à envoyer les consignes au robot.`;
+    this.statusMessage = `Arrivée sélectionnée : nœud ${node}. Prêt à envoyer la mission.`;
   }
 
   selectHeading(heading: Heading): void {
@@ -87,7 +139,7 @@ export class Node implements OnInit {
     this.errorMessage = null;
     this.isSending = true;
     this.moveRequestPending = true;
-    this.statusMessage = 'Consignes envoyées. En attente de l’arrivée du robot…';
+    this.statusMessage = 'Mission envoyée. En attente de l’arrivée du robot…';
 
     this.http
       .post<MoveResult>(this.moveEndpoint, {
@@ -107,10 +159,12 @@ export class Node implements OnInit {
         error: (error: HttpErrorResponse) => {
           const reason =
             error.status === 0 ? 'Backend injoignable' : `Erreur HTTP ${error.status}`;
+          const details =
+            typeof error.error?.details === 'string' ? ` ${error.error.details}` : '';
           this.moveRequestPending = false;
           this.isSending = false;
-          this.errorMessage = `${reason}. Vérifiez la connexion du robot et sa position, puis réessayez.`;
-          this.statusMessage = 'Le déplacement du robot a échoué.';
+          this.errorMessage = `${reason}.${details} Vérifiez la connexion du robot et sa position, puis réessayez.`;
+          this.statusMessage = 'La mission a échoué.';
           this.changeDetector.markForCheck();
         },
       });
@@ -124,15 +178,15 @@ export class Node implements OnInit {
     this.startNode = null;
     this.destinationNode = null;
     this.errorMessage = null;
-    this.statusMessage = 'Sélectionnez le nœud de départ sur la carte.';
+    this.statusMessage = 'Sélectionnez le nœud de départ sur le circuit.';
   }
 
   headingLabel(heading: Heading): string {
     const labels: Record<Heading, string> = {
-      up: 'Est',
-      right: 'Sud',
-      down: 'Ouest',
-      left: 'Nord',
+      N: 'Nord',
+      E: 'Est',
+      S: 'Sud',
+      O: 'Ouest',
     };
 
     return labels[heading];

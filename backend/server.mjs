@@ -1,11 +1,11 @@
 import { createServer as createHttpServer } from 'node:http';
-import { createServer as createTcpServer } from 'node:net';
+import { createConnection as createTcpConnection } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const MAX_BODY_BYTES = 16 * 1024;
 const MAX_LINE_LENGTH = 1024;
-const HEADINGS = ['up', 'right', 'down', 'left'];
+const HEADINGS = ['N', 'E', 'S', 'O'];
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -13,6 +13,8 @@ class HttpError extends Error {
     this.status = status;
   }
 }
+
+class RobotMissionError extends Error {}
 
 function sendJson(response, status, value) {
   if (response.destroyed || response.writableEnded) {
@@ -45,6 +47,10 @@ async function readJson(request) {
 }
 
 function validNode(node) {
+  return Number.isInteger(node) && node >= 0 && node <= 12;
+}
+
+function validDestination(node) {
   return Number.isInteger(node) && node >= 1 && node <= 12;
 }
 
@@ -82,16 +88,23 @@ function closeServer(server) {
 export function createBackend(options = {}) {
   const httpHost = options.httpHost ?? process.env.API_HOST ?? '127.0.0.1';
   const httpPort = options.httpPort ?? Number(process.env.API_PORT ?? 3000);
-  const robotHost = options.robotHost ?? process.env.ROBOT_TCP_HOST ?? '0.0.0.0';
-  const robotPort = options.robotPort ?? Number(process.env.ROBOT_TCP_PORT ?? 5050);
-  const ackTimeoutMs = options.ackTimeoutMs ?? Number(process.env.ROBOT_STEP_TIMEOUT_MS ?? 120000);
-  const robotToken = options.robotToken ?? process.env.ROBOT_TOKEN ?? '';
+  const robotHost = options.robotHost ?? process.env.ROBOT_TCP_HOST ?? '192.168.4.1';
+  const robotPort = options.robotPort ?? Number(process.env.ROBOT_TCP_PORT ?? 5000);
+  const moveTimeoutMs =
+    options.moveTimeoutMs ??
+    Number(process.env.ROBOT_MOVE_TIMEOUT_MS ?? process.env.ROBOT_STEP_TIMEOUT_MS ?? 120000);
+  const reconnectIntervalMs = options.reconnectIntervalMs ?? 2000;
 
-  if (!Number.isInteger(ackTimeoutMs) || ackTimeoutMs < 1) {
-    throw new Error('ROBOT_STEP_TIMEOUT_MS must be a positive integer.');
+  if (!Number.isInteger(moveTimeoutMs) || moveTimeoutMs < 1) {
+    throw new Error('ROBOT_MOVE_TIMEOUT_MS must be a positive integer.');
+  }
+  if (!Number.isInteger(reconnectIntervalMs) || reconnectIntervalMs < 1) {
+    throw new Error('reconnectIntervalMs must be a positive integer.');
   }
 
   let robot = null;
+  let reconnectTimer = null;
+  let isClosing = false;
   let pendingMove = null;
   let movementInProgress = false;
   let currentNode = null;
@@ -128,9 +141,7 @@ export function createBackend(options = {}) {
   }
 
   function handleRobotLine(line, connection) {
-    const readyMessage = robotToken ? `READY ${robotToken}` : 'READY';
-
-    if (line === readyMessage) {
+    if (line === 'READY') {
       connection.ready = true;
       clearTimeout(connection.handshakeTimer);
       connection.socket.write('WELCOME\n');
@@ -142,8 +153,12 @@ export function createBackend(options = {}) {
       rejectPendingMove(new Error(line.slice('FAULT '.length)), connection.socket);
       return;
     }
+    if (line.startsWith('ERREUR ')) {
+      rejectPendingMove(new RobotMissionError(line), connection.socket);
+      return;
+    }
 
-    const positionMatch = /^POSITION (\d+) (\d+) (up|right|down|left)$/.exec(line);
+    const positionMatch = /^POSITION (\d+) (\d+) ([NESO])$/.exec(line);
     if (positionMatch) {
       const [, sequenceText, nodeText, heading] = positionMatch;
       const sequence = Number(sequenceText);
@@ -169,7 +184,7 @@ export function createBackend(options = {}) {
       const sequence = Number(arrivalMatch[1]);
       const node = Number(arrivalMatch[2]);
 
-      if (!validNode(node)) {
+      if (!validDestination(node)) {
         rejectPendingMove(new Error(`Robot reported invalid arrival node ${arrivalMatch[2]}.`), connection.socket);
         return;
       }
@@ -188,12 +203,24 @@ export function createBackend(options = {}) {
     }
   }
 
-  const robotServer = createTcpServer((socket) => {
-    if (robot && !robot.socket.destroyed) {
-      socket.end('BUSY\n');
+  function scheduleRobotReconnect() {
+    if (isClosing || reconnectTimer) {
       return;
     }
 
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connectToRobot();
+    }, reconnectIntervalMs);
+    reconnectTimer.unref();
+  }
+
+  function connectToRobot() {
+    if (isClosing || robot) {
+      return;
+    }
+
+    const socket = createTcpConnection({ host: robotHost, port: robotPort });
     socket.setEncoding('utf8');
     socket.setNoDelay(true);
 
@@ -208,6 +235,10 @@ export function createBackend(options = {}) {
       }, 10000),
     };
     robot = connection;
+
+    socket.on('connect', () => {
+      console.log(`Connecting to robot at ${robotHost}:${robotPort}.`);
+    });
 
     socket.on('data', (chunk) => {
       connection.buffer += chunk;
@@ -236,20 +267,30 @@ export function createBackend(options = {}) {
       clearTimeout(connection.handshakeTimer);
       if (robot === connection) {
         robot = null;
+        currentNode = null;
+        currentHeading = null;
       }
       rejectPendingMove(new Error('Robot disconnected before reaching the destination.'), socket);
-      console.log('Robot disconnected.');
+      if (!isClosing) {
+        console.log('Robot disconnected. Retrying connection.');
+        scheduleRobotReconnect();
+      }
     });
-  });
+  }
 
   async function handleMove(request, response) {
     const body = await readJson(request);
     const { startNode, destinationNode, heading } = body ?? {};
 
-    if (!validNode(startNode) || !validNode(destinationNode) || !HEADINGS.includes(heading)) {
+    if (
+      !validNode(startNode) ||
+      !validDestination(destinationNode) ||
+      startNode === destinationNode ||
+      !HEADINGS.includes(heading)
+    ) {
       throw new HttpError(
         400,
-        'startNode and destinationNode must be integers from 1 to 12, and heading must be up, right, down, or left.',
+        'startNode must be from 0 to 12, destinationNode from 1 to 12, and heading must be N, E, S, or O.',
       );
     }
     if (movementInProgress) {
@@ -269,7 +310,8 @@ export function createBackend(options = {}) {
     movementInProgress = true;
     currentNode = startNode;
     currentHeading = heading;
-    const sequence = nextSequence++;
+    const sequence = nextSequence;
+    nextSequence = nextSequence === 2147483647 ? 1 : nextSequence + 1;
 
     try {
       await sendMoveAndWait(connection, sequence, startNode, heading, destinationNode);
@@ -282,13 +324,16 @@ export function createBackend(options = {}) {
         heading: currentHeading,
       });
     } catch (error) {
-      currentNode = null;
-      currentHeading = null;
+      const missionRejected = error instanceof RobotMissionError;
+      if (!missionRejected) {
+        currentNode = null;
+        currentHeading = null;
+      }
       console.error(`Robot movement failed: ${error.message}`);
-      sendJson(response, 502, {
-        error: 'Robot failed to reach the destination.',
+      sendJson(response, missionRejected ? 422 : 502, {
+        error: missionRejected ? 'Robot rejected the mission.' : 'Robot failed to reach the destination.',
         details: error.message,
-        requiresSynchronization: true,
+        requiresSynchronization: !missionRejected,
       });
     } finally {
       movementInProgress = false;
@@ -319,10 +364,10 @@ export function createBackend(options = {}) {
           pendingMove = null;
           reject(new Error(`Timed out waiting for the robot to reach node ${destinationNode}.`));
         }
-      }, ackTimeoutMs);
+      }, moveTimeoutMs);
       pendingMove = pending;
 
-      connection.socket.write(`GO ${sequence} ${startNode} ${heading} ${destinationNode}\n`, (error) => {
+      connection.socket.write(`MISSION ${sequence} ${startNode} ${heading} ${destinationNode}\n`, (error) => {
         if (error) {
           rejectPendingMove(error, connection.socket);
         }
@@ -337,7 +382,7 @@ export function createBackend(options = {}) {
     if (!validNode(node) || !HEADINGS.includes(heading)) {
       throw new HttpError(
         400,
-        'node must be from 1 to 12 and heading must be up, right, down, or left.',
+        'node must be from 0 to 12 and heading must be N, E, S, or O.',
       );
     }
     if (movementInProgress) {
@@ -369,11 +414,6 @@ export function createBackend(options = {}) {
         return;
       }
 
-      if (request.method === 'POST' && url.pathname === '/api/robot/path') {
-        sendJson(response, 404, { error: 'Route not found.' });
-        return;
-      }
-
       if (request.method === 'POST' && url.pathname === '/api/robot/move') {
         await handleMove(request, response);
         return;
@@ -398,19 +438,20 @@ export function createBackend(options = {}) {
 
   return {
     httpServer,
-    robotServer,
     listen() {
-      return Promise.all([
-        listen(httpServer, httpPort, httpHost),
-        listen(robotServer, robotPort, robotHost),
-      ]);
+      return listen(httpServer, httpPort, httpHost).then((address) => {
+        connectToRobot();
+        return address;
+      });
     },
     close() {
+      isClosing = true;
+      clearTimeout(reconnectTimer);
       if (robot) {
         robot.socket.destroy();
       }
       rejectPendingMove(new Error('Backend is shutting down.'));
-      return Promise.all([closeServer(httpServer), closeServer(robotServer)]);
+      return closeServer(httpServer);
     },
   };
 }
@@ -425,7 +466,7 @@ if (isDirectRun) {
     .then(() => {
       console.log(`HTTP API listening on http://127.0.0.1:${process.env.API_PORT ?? 3000}.`);
       console.log(
-        `Arduino TCP server listening on ${process.env.ROBOT_TCP_HOST ?? '0.0.0.0'}:${process.env.ROBOT_TCP_PORT ?? 5050}.`,
+        `Connecting to Arduino TCP server at ${process.env.ROBOT_TCP_HOST ?? '192.168.4.1'}:${process.env.ROBOT_TCP_PORT ?? 5000}.`,
       );
     })
     .catch((error) => {

@@ -3,7 +3,7 @@
     <div class="brand">
       <div>
         <p class="eyebrow">COMMANDE DU ROBOT</p>
-        <h1>Navigation</h1>
+        <h1>Navigation sur le circuit</h1>
       </div>
     </div>
     <div class="connection-state">
@@ -16,36 +16,45 @@
     <article class="map-card">
       <div class="section-heading">
         <div>
-          <p class="eyebrow">GRILLE 4 × 3</p>
+          <p class="eyebrow">CIRCUIT DU ROBOT</p>
           <h2>Carte des nœuds</h2>
         </div>
-        <span class="map-size">4 colonnes · 3 lignes</span>
+        <span class="map-size">Nœuds 0 à 12</span>
       </div>
 
-      <div class="map" role="group" aria-label="Carte interactive, 12 nœuds">
-        @for (node of nodes; track node) {
+      <div class="map" role="group" aria-label="Carte interactive du circuit, 13 nœuds">
+        <svg class="map-edges" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+          @for (edge of edges; track $index) {
+            <line [attr.x1]="edge.x1" [attr.y1]="edge.y1" [attr.x2]="edge.x2" [attr.y2]="edge.y2" />
+          }
+        </svg>
+        @for (node of nodes; track node.id) {
           <button
             type="button"
             class="node"
-            [class.node-start]="node === startNode"
-            [class.node-destination]="node === destinationNode"
-            [class.node-robot]="node === robotNode"
-            [disabled]="isSending"
+            [class.node-start]="node.id === startNode"
+            [class.node-destination]="node.id === destinationNode"
+            [class.node-robot]="node.id === robotNode"
+            [style.left.%]="node.x"
+            [style.top.%]="node.y"
+            [attr.data-node]="node.id"
+            [disabled]="isSending || (startNode !== null && node.id === 0)"
             [attr.aria-label]="
               'Nœud ' +
-              node +
-              (node === startNode ? ', départ' : '') +
-              (node === destinationNode ? ', arrivée' : '') +
-              (node === robotNode ? ', position actuelle du robot' : '')
+              node.id +
+              (node.id === 0 ? ', départ uniquement' : '') +
+              (node.id === startNode ? ', départ' : '') +
+              (node.id === destinationNode ? ', arrivée' : '') +
+              (node.id === robotNode ? ', position actuelle du robot' : '')
             "
-            (click)="selectNode(node)"
+            (click)="selectNode(node.id)"
           >
-            <span class="node-number">{{ node }}</span>
-            @if (node === robotNode) {
+            <span class="node-number">{{ node.id }}</span>
+            @if (node.id === robotNode) {
               <span class="node-label">Robot</span>
-            } @else if (node === startNode) {
+            } @else if (node.id === startNode) {
               <span class="node-label">Départ</span>
-            } @else if (node === destinationNode) {
+            } @else if (node.id === destinationNode) {
               <span class="node-label">Arrivée</span>
             }
           </button>
@@ -62,18 +71,18 @@
     <aside class="control-card">
       <div class="section-heading">
         <div>
-          <p class="eyebrow">CONSIGNES</p>
+          <p class="eyebrow">MISSION</p>
           <h2>Destination du robot</h2>
         </div>
       </div>
 
       <p class="instructions">
         @if (startNode === null) {
-          Cliquez sur le nœud où se trouve le robot, puis indiquez son orientation et son arrivée.
+          Cliquez sur le nœud de départ, choisissez l’orientation du robot, puis cliquez sur l’arrivée.
         } @else if (isSending) {
-          Le robot se déplace. Sa position est mise à jour sur la carte.
+          Le robot calcule et suit son itinéraire. Sa position s’affiche sur la carte.
         } @else if (destinationNode !== null) {
-          Vérifiez le départ et l’orientation, puis envoyez la destination au robot.
+          Vérifiez les paramètres puis envoyez la mission au robot.
         } @else {
           Choisissez l’orientation, puis cliquez sur le nœud d’arrivée.
         }
@@ -147,7 +156,7 @@
         [disabled]="startNode === null || destinationNode === null || isSending"
         (click)="sendToRobot()"
       >
-        {{ isSending ? 'Déplacement en cours…' : 'Envoyer au robot' }}
+        {{ isSending ? 'Déplacement en cours…' : 'Envoyer la mission' }}
       </button>
 
       @if (startNode !== null) {
@@ -162,8 +171,7 @@
       }
 
       <p class="footnote">
-        Le robot reçoit le départ, l’orientation et l’arrivée. Il choisit son déplacement et signale
-        sa position à chaque nœud.
+        Le robot calcule lui-même le chemin avec son plan embarqué. Orientation : N Nord, E Est, S Sud, O Ouest.
       </p>
     </aside>
   </section>

@@ -31,105 +31,110 @@ function createLineReader(socket) {
     });
 }
 
-test('pathfinding endpoint is no longer available', async (t) => {
+test('backend connects to the robot and tracks mission position reports', async (t) => {
+  let robot;
+  let nextLine;
+  let resolveConnection;
+  const connection = new Promise((resolve) => {
+    resolveConnection = resolve;
+  });
+  const robotServer = net.createServer((socket) => {
+    robot = socket;
+    nextLine = createLineReader(socket);
+    socket.write('READY\n');
+    resolveConnection();
+  });
+  await new Promise((resolve) => robotServer.listen(0, '127.0.0.1', resolve));
+
   const backend = createBackend({
     httpHost: '127.0.0.1',
     httpPort: 0,
     robotHost: '127.0.0.1',
-    robotPort: 0,
+    robotPort: robotServer.address().port,
+    moveTimeoutMs: 3000,
+    reconnectIntervalMs: 100,
   });
-  await backend.listen();
-
-  t.after(() => backend.close());
-
-  const response = await fetch(`http://127.0.0.1:${backend.httpServer.address().port}/api/robot/path`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ startNode: 1, destinationNode: 12 }),
-  });
-
-  assert.equal(response.status, 404);
-});
-
-test('backend sends the destination and tracks position reports from the Arduino', async (t) => {
-  const backend = createBackend({
-    httpHost: '127.0.0.1',
-    httpPort: 0,
-    robotHost: '127.0.0.1',
-    robotPort: 0,
-    ackTimeoutMs: 3000,
-  });
-  const [, robotAddress] = await backend.listen();
-  const robot = net.createConnection(robotAddress.port, '127.0.0.1');
-  const nextLine = createLineReader(robot);
-
   t.after(async () => {
-    robot.destroy();
     await backend.close();
+    await new Promise((resolve) => robotServer.close(resolve));
   });
 
-  await new Promise((resolve, reject) => {
-    robot.once('connect', resolve);
-    robot.once('error', reject);
-  });
-  robot.write('READY\n');
+  await backend.listen();
+  await connection;
   assert.equal(await nextLine(), 'WELCOME');
-  robot.write('POSITION 0 1 up\n');
-  assert.equal(await nextLine(), 'POSITION_ACK 0 1');
+  robot.write('POSITION 0 0 E\n');
+  assert.equal(await nextLine(), 'POSITION_ACK 0 0');
 
   const baseUrl = `http://127.0.0.1:${backend.httpServer.address().port}`;
   const moveResponse = fetch(`${baseUrl}/api/robot/move`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ startNode: 1, heading: 'up', destinationNode: 3 }),
+    body: JSON.stringify({ startNode: 0, heading: 'E', destinationNode: 9 }),
   });
 
-  assert.equal(await nextLine(), 'GO 1 1 up 3');
-  robot.write('POSITION 1 2 right\n');
-  assert.equal(await nextLine(), 'POSITION_ACK 1 2');
+  assert.equal(await nextLine(), 'MISSION 1 0 E 9');
+  robot.write('POSITION 1 7 E\n');
+  assert.equal(await nextLine(), 'POSITION_ACK 1 7');
 
   const statusResponse = await fetch(`${baseUrl}/api/robot/status`);
   assert.deepEqual(await statusResponse.json(), {
     connected: true,
     movementInProgress: true,
-    node: 2,
-    heading: 'right',
+    node: 7,
+    heading: 'E',
     requiresSynchronization: false,
   });
 
-  robot.write('POSITION 1 3 right\n');
-  assert.equal(await nextLine(), 'POSITION_ACK 1 3');
-  robot.write('ARRIVED 1 3\n');
+  robot.write('POSITION 1 9 E\n');
+  assert.equal(await nextLine(), 'POSITION_ACK 1 9');
+  robot.write('ARRIVED 1 9\n');
   assert.equal(await nextLine(), 'ARRIVED_ACK 1');
 
   const response = await moveResponse;
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), {
     completed: true,
-    startNode: 1,
-    destinationNode: 3,
-    node: 3,
-    heading: 'right',
+    startNode: 0,
+    destinationNode: 9,
+    node: 9,
+    heading: 'E',
   });
+
+  const rejectedMove = fetch(`${baseUrl}/api/robot/move`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ startNode: 9, heading: 'E', destinationNode: 12 }),
+  });
+  assert.equal(await nextLine(), 'MISSION 2 9 E 12');
+  robot.write('ERREUR ITINERAIRE_IMPOSSIBLE\n');
+
+  const rejectedResponse = await rejectedMove;
+  assert.equal(rejectedResponse.status, 422);
+  assert.equal((await rejectedResponse.json()).requiresSynchronization, false);
 });
 
 test('move request requires a valid starting orientation', async (t) => {
+  const robotServer = net.createServer();
+  await new Promise((resolve) => robotServer.listen(0, '127.0.0.1', resolve));
   const backend = createBackend({
     httpHost: '127.0.0.1',
     httpPort: 0,
     robotHost: '127.0.0.1',
-    robotPort: 0,
+    robotPort: robotServer.address().port,
   });
   await backend.listen();
 
-  t.after(() => backend.close());
+  t.after(async () => {
+    await backend.close();
+    await new Promise((resolve) => robotServer.close(resolve));
+  });
 
   const response = await fetch(
     `http://127.0.0.1:${backend.httpServer.address().port}/api/robot/move`,
     {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ startNode: 1, destinationNode: 3, heading: 'north' }),
+      body: JSON.stringify({ startNode: 1, destinationNode: 3, heading: 'NORTH' }),
     },
   );
 
