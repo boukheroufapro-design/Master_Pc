@@ -31,51 +31,33 @@ function createLineReader(socket) {
     });
 }
 
-test('path endpoint returns the Dijkstra result without requiring a connected robot', async (t) => {
+test('pathfinding endpoint is no longer available', async (t) => {
   const backend = createBackend({
     httpHost: '127.0.0.1',
     httpPort: 0,
     robotHost: '127.0.0.1',
     robotPort: 0,
-    initialHeading: 'up',
   });
   await backend.listen();
 
   t.after(() => backend.close());
 
-  const response = await fetch(
-    `http://127.0.0.1:${backend.httpServer.address().port}/api/robot/path`,
-    {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ startNode: 1, destinationNode: 12 }),
-    },
-  );
-
-  assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), {
-    startNode: 1,
-    destinationNode: 12,
-    path: [1, 2, 3, 4, 8, 12],
-    instructions: [
-      { from: 1, to: 2, turn: 'RIGHT', heading: 'right' },
-      { from: 2, to: 3, turn: 'STRAIGHT', heading: 'right' },
-      { from: 3, to: 4, turn: 'STRAIGHT', heading: 'right' },
-      { from: 4, to: 8, turn: 'RIGHT', heading: 'down' },
-      { from: 8, to: 12, turn: 'STRAIGHT', heading: 'down' },
-    ],
-    heading: 'down',
+  const response = await fetch(`http://127.0.0.1:${backend.httpServer.address().port}/api/robot/path`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ startNode: 1, destinationNode: 12 }),
   });
+
+  assert.equal(response.status, 404);
 });
 
-test('backend waits for each Arduino acknowledgement before sending the next step', async (t) => {
+test('backend sends the destination and tracks position reports from the Arduino', async (t) => {
   const backend = createBackend({
     httpHost: '127.0.0.1',
     httpPort: 0,
     robotHost: '127.0.0.1',
     robotPort: 0,
     ackTimeoutMs: 3000,
-    initialHeading: 'up',
   });
   const [, robotAddress] = await backend.listen();
   const robot = net.createConnection(robotAddress.port, '127.0.0.1');
@@ -92,22 +74,33 @@ test('backend waits for each Arduino acknowledgement before sending the next ste
   });
   robot.write('READY\n');
   assert.equal(await nextLine(), 'WELCOME');
+  robot.write('POSITION 0 1 up\n');
+  assert.equal(await nextLine(), 'POSITION_ACK 0 1');
 
-  const moveResponse = fetch(
-    `http://127.0.0.1:${backend.httpServer.address().port}/api/robot/move`,
-    {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ startNode: 1, destinationNode: 3 }),
-    },
-  );
+  const baseUrl = `http://127.0.0.1:${backend.httpServer.address().port}`;
+  const moveResponse = fetch(`${baseUrl}/api/robot/move`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ startNode: 1, heading: 'up', destinationNode: 3 }),
+  });
 
-  assert.equal(await nextLine(), 'STEP 1 1 2 RIGHT');
-  robot.write('DONE 1 2\n');
-  assert.equal(await nextLine(), 'STEP 2 2 3 STRAIGHT');
-  robot.write('DONE 2 3\n');
-  assert.equal(await nextLine(), 'ARRIVED 3 3');
-  robot.write('ARRIVED_ACK 3\n');
+  assert.equal(await nextLine(), 'GO 1 1 up 3');
+  robot.write('POSITION 1 2 right\n');
+  assert.equal(await nextLine(), 'POSITION_ACK 1 2');
+
+  const statusResponse = await fetch(`${baseUrl}/api/robot/status`);
+  assert.deepEqual(await statusResponse.json(), {
+    connected: true,
+    movementInProgress: true,
+    node: 2,
+    heading: 'right',
+    requiresSynchronization: false,
+  });
+
+  robot.write('POSITION 1 3 right\n');
+  assert.equal(await nextLine(), 'POSITION_ACK 1 3');
+  robot.write('ARRIVED 1 3\n');
+  assert.equal(await nextLine(), 'ARRIVED_ACK 1');
 
   const response = await moveResponse;
   assert.equal(response.status, 200);
@@ -115,11 +108,30 @@ test('backend waits for each Arduino acknowledgement before sending the next ste
     completed: true,
     startNode: 1,
     destinationNode: 3,
-    path: [1, 2, 3],
-    instructions: [
-      { from: 1, to: 2, turn: 'RIGHT', heading: 'right' },
-      { from: 2, to: 3, turn: 'STRAIGHT', heading: 'right' },
-    ],
+    node: 3,
     heading: 'right',
   });
+});
+
+test('move request requires a valid starting orientation', async (t) => {
+  const backend = createBackend({
+    httpHost: '127.0.0.1',
+    httpPort: 0,
+    robotHost: '127.0.0.1',
+    robotPort: 0,
+  });
+  await backend.listen();
+
+  t.after(() => backend.close());
+
+  const response = await fetch(
+    `http://127.0.0.1:${backend.httpServer.address().port}/api/robot/move`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ startNode: 1, destinationNode: 3, heading: 'north' }),
+    },
+  );
+
+  assert.equal(response.status, 400);
 });

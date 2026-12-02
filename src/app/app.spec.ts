@@ -1,12 +1,13 @@
 import { TestBed } from '@angular/core/testing';
 import { provideHttpClient } from '@angular/common/http';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { App } from './app';
 
 describe('App', () => {
   beforeEach(async () => {
     await TestBed.configureTestingModule({
       imports: [App],
-      providers: [provideHttpClient()],
+      providers: [provideHttpClient(), provideHttpClientTesting()],
     })
       .compileComponents();
   });
@@ -20,7 +21,13 @@ describe('App', () => {
   it('should render the robot map', async () => {
     const fixture = TestBed.createComponent(App);
     fixture.detectChanges();
-    await fixture.whenStable();
+    TestBed.inject(HttpTestingController).expectOne('/api/robot/status').flush({
+      connected: false,
+      movementInProgress: false,
+      node: null,
+      heading: null,
+      requiresSynchronization: false,
+    });
     const compiled = fixture.nativeElement as HTMLElement;
     expect(compiled.querySelector('app-node')).toBeTruthy();
   });

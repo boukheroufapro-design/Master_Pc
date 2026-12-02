@@ -2,10 +2,10 @@ import { createServer as createHttpServer } from 'node:http';
 import { createServer as createTcpServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { createInstructions, findShortestPath, HEADINGS } from './pathfinding.mjs';
 
 const MAX_BODY_BYTES = 16 * 1024;
 const MAX_LINE_LENGTH = 1024;
+const HEADINGS = ['up', 'right', 'down', 'left'];
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -86,41 +86,43 @@ export function createBackend(options = {}) {
   const robotPort = options.robotPort ?? Number(process.env.ROBOT_TCP_PORT ?? 5050);
   const ackTimeoutMs = options.ackTimeoutMs ?? Number(process.env.ROBOT_STEP_TIMEOUT_MS ?? 120000);
   const robotToken = options.robotToken ?? process.env.ROBOT_TOKEN ?? '';
-  const initialHeading = options.initialHeading ?? process.env.ROBOT_INITIAL_HEADING ?? 'up';
 
-  if (!HEADINGS.includes(initialHeading)) {
-    throw new Error(`ROBOT_INITIAL_HEADING must be one of: ${HEADINGS.join(', ')}.`);
-  }
   if (!Number.isInteger(ackTimeoutMs) || ackTimeoutMs < 1) {
     throw new Error('ROBOT_STEP_TIMEOUT_MS must be a positive integer.');
   }
 
   let robot = null;
-  let pendingAck = null;
+  let pendingMove = null;
   let movementInProgress = false;
   let currentNode = null;
-  let currentHeading = initialHeading;
+  let currentHeading = null;
   let nextSequence = 1;
 
-  function rejectPending(error, socket) {
-    if (!pendingAck || (socket && pendingAck.socket !== socket)) {
+  function rejectPendingMove(error, socket) {
+    if (!pendingMove || (socket && pendingMove.connection.socket !== socket)) {
       return;
     }
 
-    const pending = pendingAck;
-    pendingAck = null;
+    const pending = pendingMove;
+    pendingMove = null;
     clearTimeout(pending.timer);
     pending.reject(error);
   }
 
-  function resolvePending(line, socket) {
-    if (!pendingAck || pendingAck.socket !== socket || pendingAck.expectedLine !== line) {
+  function resolvePendingMove(connection, sequence, node) {
+    const pending = pendingMove;
+    if (
+      !pending ||
+      pending.connection !== connection ||
+      pending.sequence !== sequence ||
+      pending.destinationNode !== node
+    ) {
       return false;
     }
 
-    const pending = pendingAck;
-    pendingAck = null;
+    pendingMove = null;
     clearTimeout(pending.timer);
+    connection.socket.write(`ARRIVED_ACK ${sequence}\n`);
     pending.resolve();
     return true;
   }
@@ -137,11 +139,53 @@ export function createBackend(options = {}) {
     }
 
     if (line.startsWith('FAULT ')) {
-      rejectPending(new Error(line.slice('FAULT '.length)), connection.socket);
+      rejectPendingMove(new Error(line.slice('FAULT '.length)), connection.socket);
       return;
     }
 
-    resolvePending(line, connection.socket);
+    const positionMatch = /^POSITION (\d+) (\d+) (up|right|down|left)$/.exec(line);
+    if (positionMatch) {
+      const [, sequenceText, nodeText, heading] = positionMatch;
+      const sequence = Number(sequenceText);
+      const node = Number(nodeText);
+
+      if (!validNode(node)) {
+        rejectPendingMove(new Error(`Robot reported invalid node ${nodeText}.`), connection.socket);
+        return;
+      }
+      const reportsActiveMove =
+        pendingMove?.connection === connection && pendingMove.sequence === sequence;
+      const reportsIdlePosition = !pendingMove && sequence === 0;
+      if (reportsActiveMove || reportsIdlePosition) {
+        currentNode = node;
+        currentHeading = heading;
+        connection.socket.write(`POSITION_ACK ${sequence} ${node}\n`);
+      }
+      return;
+    }
+
+    const arrivalMatch = /^ARRIVED (\d+) (\d+)$/.exec(line);
+    if (arrivalMatch) {
+      const sequence = Number(arrivalMatch[1]);
+      const node = Number(arrivalMatch[2]);
+
+      if (!validNode(node)) {
+        rejectPendingMove(new Error(`Robot reported invalid arrival node ${arrivalMatch[2]}.`), connection.socket);
+        return;
+      }
+      if (pendingMove?.connection === connection && pendingMove.sequence === sequence) {
+        if (pendingMove.destinationNode !== node) {
+          rejectPendingMove(
+            new Error(`Robot reported arrival at node ${node}, expected ${pendingMove.destinationNode}.`),
+            connection.socket,
+          );
+          return;
+        }
+
+        currentNode = node;
+        resolvePendingMove(connection, sequence, node);
+      }
+    }
   }
 
   const robotServer = createTcpServer((socket) => {
@@ -185,7 +229,7 @@ export function createBackend(options = {}) {
 
     socket.on('error', (error) => {
       console.error(`Robot connection error: ${error.message}`);
-      rejectPending(error, socket);
+      rejectPendingMove(error, socket);
     });
 
     socket.on('close', () => {
@@ -193,19 +237,19 @@ export function createBackend(options = {}) {
       if (robot === connection) {
         robot = null;
       }
-      rejectPending(new Error('Robot disconnected before acknowledging the command.'), socket);
+      rejectPendingMove(new Error('Robot disconnected before reaching the destination.'), socket);
       console.log('Robot disconnected.');
     });
   });
 
   async function handleMove(request, response) {
     const body = await readJson(request);
-    const { startNode, destinationNode } = body ?? {};
+    const { startNode, destinationNode, heading } = body ?? {};
 
-    if (!validNode(startNode) || !validNode(destinationNode) || startNode === destinationNode) {
+    if (!validNode(startNode) || !validNode(destinationNode) || !HEADINGS.includes(heading)) {
       throw new HttpError(
         400,
-        'startNode and destinationNode must be different integers from 1 to 12.',
+        'startNode and destinationNode must be integers from 1 to 12, and heading must be up, right, down, or left.',
       );
     }
     if (movementInProgress) {
@@ -214,12 +258,6 @@ export function createBackend(options = {}) {
     if (!robot?.ready || robot.socket.destroyed) {
       throw new HttpError(503, 'No ready Arduino is connected over TCP.');
     }
-    if (currentHeading === null) {
-      throw new HttpError(
-        409,
-        'Robot pose is unknown after a communication failure. Synchronize its node and heading first.',
-      );
-    }
     if (currentNode !== null && currentNode !== startNode) {
       throw new HttpError(
         409,
@@ -227,39 +265,20 @@ export function createBackend(options = {}) {
       );
     }
 
-    const path = findShortestPath(startNode, destinationNode);
-    const instructions = createInstructions(path, currentHeading);
     const connection = robot;
     movementInProgress = true;
-    if (currentNode === null) {
-      currentNode = startNode;
-    }
+    currentNode = startNode;
+    currentHeading = heading;
+    const sequence = nextSequence++;
 
     try {
-      for (const instruction of instructions) {
-        const sequence = nextSequence++;
-        await sendAndWait(
-          connection,
-          `STEP ${sequence} ${instruction.from} ${instruction.to} ${instruction.turn}`,
-          `DONE ${sequence} ${instruction.to}`,
-        );
-        currentNode = instruction.to;
-        currentHeading = instruction.heading;
-      }
-
-      const arrivalSequence = nextSequence++;
-      await sendAndWait(
-        connection,
-        `ARRIVED ${arrivalSequence} ${destinationNode}`,
-        `ARRIVED_ACK ${arrivalSequence}`,
-      );
+      await sendMoveAndWait(connection, sequence, startNode, heading, destinationNode);
 
       sendJson(response, 200, {
         completed: true,
         startNode,
         destinationNode,
-        path,
-        instructions,
+        node: currentNode,
         heading: currentHeading,
       });
     } catch (error) {
@@ -267,7 +286,7 @@ export function createBackend(options = {}) {
       currentHeading = null;
       console.error(`Robot movement failed: ${error.message}`);
       sendJson(response, 502, {
-        error: 'Robot failed to acknowledge the complete route.',
+        error: 'Robot failed to reach the destination.',
         details: error.message,
         requiresSynchronization: true,
       });
@@ -276,50 +295,36 @@ export function createBackend(options = {}) {
     }
   }
 
-  async function handlePath(request, response) {
-    const body = await readJson(request);
-    const { startNode, destinationNode } = body ?? {};
-
-    if (!validNode(startNode) || !validNode(destinationNode)) {
-      throw new HttpError(400, 'startNode and destinationNode must be integers from 1 to 12.');
-    }
-
-    const path = findShortestPath(startNode, destinationNode);
-    const instructions = createInstructions(path, initialHeading);
-    const heading = instructions.at(-1)?.heading ?? initialHeading;
-
-    sendJson(response, 200, { startNode, destinationNode, path, instructions, heading });
-  }
-
-  function sendAndWait(connection, command, expectedLine) {
+  function sendMoveAndWait(connection, sequence, startNode, heading, destinationNode) {
     return new Promise((resolve, reject) => {
       if (!connection.ready || connection.socket.destroyed) {
         reject(new Error('Robot is not connected.'));
         return;
       }
-      if (pendingAck) {
-        reject(new Error('Another robot command is awaiting acknowledgement.'));
+      if (pendingMove) {
+        reject(new Error('Another robot move is awaiting completion.'));
         return;
       }
 
       const pending = {
-        socket: connection.socket,
-        expectedLine,
+        connection,
+        sequence,
+        destinationNode,
         resolve,
         reject,
         timer: null,
       };
       pending.timer = setTimeout(() => {
-        if (pendingAck === pending) {
-          pendingAck = null;
-          reject(new Error(`Timed out waiting for "${expectedLine}".`));
+        if (pendingMove === pending) {
+          pendingMove = null;
+          reject(new Error(`Timed out waiting for the robot to reach node ${destinationNode}.`));
         }
       }, ackTimeoutMs);
-      pendingAck = pending;
+      pendingMove = pending;
 
-      connection.socket.write(`${command}\n`, (error) => {
+      connection.socket.write(`GO ${sequence} ${startNode} ${heading} ${destinationNode}\n`, (error) => {
         if (error) {
-          rejectPending(error, connection.socket);
+          rejectPendingMove(error, connection.socket);
         }
       });
     });
@@ -365,7 +370,7 @@ export function createBackend(options = {}) {
       }
 
       if (request.method === 'POST' && url.pathname === '/api/robot/path') {
-        await handlePath(request, response);
+        sendJson(response, 404, { error: 'Route not found.' });
         return;
       }
 
@@ -404,7 +409,7 @@ export function createBackend(options = {}) {
       if (robot) {
         robot.socket.destroy();
       }
-      rejectPending(new Error('Backend is shutting down.'));
+      rejectPendingMove(new Error('Backend is shutting down.'));
       return Promise.all([closeServer(httpServer), closeServer(robotServer)]);
     },
   };

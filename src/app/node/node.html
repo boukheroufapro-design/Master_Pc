@@ -2,13 +2,13 @@
   <header class="topbar">
     <div class="brand">
       <div>
-        <p class="eyebrow">PATHFINDING · DIJKSTRA</p>
-        <h1>Calcul de trajet</h1>
+        <p class="eyebrow">COMMANDE DU ROBOT</p>
+        <h1>Navigation</h1>
       </div>
     </div>
     <div class="connection-state">
-      <span class="connection-dot" aria-hidden="true"></span>
-      <span>Mode calcul · sans robot</span>
+      <span class="connection-dot" [class.connection-dot-online]="robotConnected" aria-hidden="true"></span>
+      <span>{{ robotConnected ? 'Robot connecté' : 'Robot déconnecté' }}</span>
     </div>
   </header>
 
@@ -16,7 +16,7 @@
     <article class="map-card">
       <div class="section-heading">
         <div>
-          <p class="eyebrow">GRAPHE 4 × 3</p>
+          <p class="eyebrow">GRILLE 4 × 3</p>
           <h2>Carte des nœuds</h2>
         </div>
         <span class="map-size">4 colonnes · 3 lignes</span>
@@ -27,20 +27,23 @@
           <button
             type="button"
             class="node"
-            [class.node-on-path]="isNodeOnPath(node)"
             [class.node-start]="node === startNode"
             [class.node-destination]="node === destinationNode"
-            [disabled]="isCalculating"
+            [class.node-robot]="node === robotNode"
+            [disabled]="isSending"
             [attr.aria-label]="
               'Nœud ' +
               node +
               (node === startNode ? ', départ' : '') +
-              (node === destinationNode ? ', destination' : '')
+              (node === destinationNode ? ', arrivée' : '') +
+              (node === robotNode ? ', position actuelle du robot' : '')
             "
             (click)="selectNode(node)"
           >
             <span class="node-number">{{ node }}</span>
-            @if (node === startNode) {
+            @if (node === robotNode) {
+              <span class="node-label">Robot</span>
+            } @else if (node === startNode) {
               <span class="node-label">Départ</span>
             } @else if (node === destinationNode) {
               <span class="node-label">Arrivée</span>
@@ -51,30 +54,28 @@
 
       <div class="legend" aria-label="Légende">
         <span><i class="legend-dot start"></i> Départ</span>
-        <span><i class="legend-dot destination"></i> Destination</span>
-        <span><i class="legend-dot on-path"></i> Chemin calculé</span>
+        <span><i class="legend-dot destination"></i> Arrivée</span>
+        <span><i class="legend-dot robot"></i> Position du robot</span>
       </div>
     </article>
 
     <aside class="control-card">
       <div class="section-heading">
         <div>
-          <p class="eyebrow">RÉSULTAT DE L’ALGORITHME</p>
-          <h2>Chemin optimal</h2>
+          <p class="eyebrow">CONSIGNES</p>
+          <h2>Destination du robot</h2>
         </div>
       </div>
 
       <p class="instructions">
         @if (startNode === null) {
-          Cliquez sur un nœud pour définir le départ, puis choisissez la destination.
-        } @else if (isCalculating) {
-          Dijkstra calcule le plus court chemin dans le backend…
-        } @else if (path !== null) {
-          Le trajet est calculé. Aucun mouvement n’est envoyé au robot.
+          Cliquez sur le nœud où se trouve le robot, puis indiquez son orientation et son arrivée.
+        } @else if (isSending) {
+          Le robot se déplace. Sa position est mise à jour sur la carte.
         } @else if (destinationNode !== null) {
-          Le calcul a échoué. Réessayez ou choisissez une autre destination.
+          Vérifiez le départ et l’orientation, puis envoyez la destination au robot.
         } @else {
-          Choisissez un nœud de destination sur la carte.
+          Choisissez l’orientation, puis cliquez sur le nœud d’arrivée.
         }
       </p>
 
@@ -83,68 +84,77 @@
           <span class="route-marker start-marker"></span>
           <div>
             <span class="route-caption">DÉPART</span>
-            <strong>{{ startNode === null ? '—' : 'Nœud ' + startNode }}</strong>
+            <strong>{{ startNode === null ? 'À choisir' : 'Nœud ' + startNode }}</strong>
           </div>
         </div>
         <div class="route-line" aria-hidden="true"></div>
         <div class="route-point">
           <span class="route-marker destination-marker"></span>
           <div>
-            <span class="route-caption">DESTINATION</span>
+            <span class="route-caption">ARRIVÉE</span>
             <strong>{{
-              destinationNode === null ? 'En attente' : 'Nœud ' + destinationNode
+              destinationNode === null ? 'À choisir' : 'Nœud ' + destinationNode
             }}</strong>
           </div>
         </div>
       </div>
 
-      @if (path !== null) {
-        <section class="result" aria-label="Résultat du calcul de chemin">
-          <div class="result-summary">
-            <strong>{{ path.length - 1 }} segment(s)</strong>
-            <span>Chemin : {{ path.join(' → ') }}</span>
-          </div>
-
-          <h3>Instructions prévues</h3>
-          @if (instructions.length === 0) {
-            <p class="no-steps">Le départ et la destination sont identiques.</p>
-          } @else {
-            <ol class="step-list">
-              @for (instruction of instructions; track instruction.from) {
-                <li>
-                  <strong>{{ instruction.from }} → {{ instruction.to }}</strong>
-                  <span
-                    >{{ turnLabel(instruction.turn) }} · direction
-                    {{ headingLabel(instruction.heading) }}</span
-                  >
-                </li>
-              }
-            </ol>
+      <fieldset class="heading-picker" [disabled]="isSending">
+        <legend>Orientation initiale</legend>
+        <div class="heading-options">
+          @for (option of headings; track option) {
+            <button
+              type="button"
+              class="heading-option"
+              [class.heading-option-selected]="heading === option"
+              [attr.aria-pressed]="heading === option"
+              (click)="selectHeading(option)"
+            >
+              {{ headingLabel(option) }}
+            </button>
           }
-        </section>
-      }
+        </div>
+      </fieldset>
+
+      <div class="robot-position route" aria-live="polite">
+        <span class="route-caption">POSITION REÇUE DU ROBOT</span>
+        <strong>{{ robotNode === null ? 'En attente' : 'Nœud ' + robotNode }}</strong>
+        @if (robotHeading !== null) {
+          <span>Orienté vers {{ headingLabel(robotHeading) }}</span>
+        }
+      </div>
 
       <div class="status" role="status" aria-live="polite">
-        @if (isCalculating) {
+        @if (isSending) {
           <span class="spinner" aria-hidden="true"></span>
         } @else {
-          <span class="status-dot" [class.status-error]="errorMessage" aria-hidden="true"></span>
+          <span class="status-dot" [class.status-error]="errorMessage || connectionError" aria-hidden="true"></span>
         }
         <span>{{ statusMessage }}</span>
       </div>
 
+      @if (connectionError) {
+        <div class="error-message" role="alert">{{ connectionError }}</div>
+      }
+
       @if (errorMessage) {
         <div class="error-message" role="alert">{{ errorMessage }}</div>
-        <button type="button" class="retry-button" (click)="retryPathCalculation()">
-          Réessayer le calcul
-        </button>
       }
+
+      <button
+        type="button"
+        class="retry-button"
+        [disabled]="startNode === null || destinationNode === null || isSending"
+        (click)="sendToRobot()"
+      >
+        {{ isSending ? 'Déplacement en cours…' : 'Envoyer au robot' }}
+      </button>
 
       @if (startNode !== null) {
         <button
           type="button"
-          class="retry-button"
-          [disabled]="isCalculating"
+          class="retry-button secondary-button"
+          [disabled]="isSending"
           (click)="resetRoute()"
         >
           Nouveau trajet
@@ -152,8 +162,8 @@
       }
 
       <p class="footnote">
-        Nœuds numérotés de 1 à 12. Chaque liaison entre voisins a un coût de 1. Le backend calcule
-        le plus court chemin sans commander le robot.
+        Le robot reçoit le départ, l’orientation et l’arrivée. Il choisit son déplacement et signale
+        sa position à chaque nœud.
       </p>
     </aside>
   </section>

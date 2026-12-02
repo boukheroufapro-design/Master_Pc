@@ -12,16 +12,6 @@ ng serve
 
 Once the server is running, open your browser and navigate to `http://localhost:4200/`. The application will automatically reload whenever you modify any of the source files.
 
-## Code scaffolding
-
-Angular CLI includes powerful code scaffolding tools. To generate a new component, run:
-
-```bash
-ng generate component component-name
-```
-
-For a complete list of available schematics (such as `components`, `directives`, or `pipes`), run:
-
 ```bash
 ng generate --help
 ```
@@ -65,27 +55,23 @@ In the second terminal, start the Angular app:
 npm start
 ```
 
-The map is a complete 4-by-3 grid. Nodes are numbered from 1 to 12, left to right and top to bottom. Dijkstra assigns every neighboring connection a cost of 1, so it selects a shortest route by number of segments. The top of the grid corresponds to physical east; the app rotates the compass labels to match.
+The map is a complete 4-by-3 grid. Nodes are numbered from 1 to 12, left to right and top to bottom. The app sends the selected start node, initial orientation, and destination directly to the robot. The robot is responsible for navigating to the destination; the backend does not calculate or send a path. The top of the grid corresponds to physical east: `up` = east, `right` = south, `down` = west, and `left` = north.
 
-Selecting a start and destination in the app calls `POST /api/robot/path`. The backend returns the shortest node sequence and turn instructions for display; this calculation does not require or command a connected robot. `ROBOT_INITIAL_HEADING` is relative to the grid (default: `up`, which corresponds to physical east).
+The Arduino connects to the computer's LAN IP on port `5050` and uses this newline-delimited TCP protocol:
 
-The Arduino must connect to the computer's LAN IP on port `5050` and implement this newline-delimited TCP protocol:
+1. Send `READY` (or `READY <token>` if authentication is enabled); the backend replies `WELCOME`.
+2. Receive `GO <sequence> <start> <heading> <destination>`, where `<heading>` is `up`, `right`, `down`, or `left`. Navigate to the destination autonomously.
+3. After connecting, report the current location with `POSITION 0 <node> <heading>`. During a move, report each reached node with `POSITION <sequence> <node> <heading>` using the `GO` sequence. The backend updates `/api/robot/status` and replies `POSITION_ACK <sequence> <node>`. The web app polls this status and highlights the reported node.
+4. On arrival, send `ARRIVED <sequence> <destination>`. The backend replies `ARRIVED_ACK <sequence>` and completes the request.
+5. On a movement failure, send `FAULT <message>`. The backend marks the robot position unknown.
 
-1. Send `READY`; the backend replies `WELCOME`.
-2. Receive `STEP <sequence> <from> <to> <turn>`, where `<turn>` is `STRAIGHT`, `LEFT`, `RIGHT`, or `UTURN`.
-3. Execute that segment and send `DONE <sequence> <to>` only after reaching node `<to>`. The backend will not send the next step before this acknowledgement.
-4. After the final segment, receive `ARRIVED <sequence> <destination>`, stop the motors, and reply `ARRIVED_ACK <sequence>`.
-
-The backend returns success to the web app only after the final arrival acknowledgement. The original supplied sketch does not implement this protocol; the replacement sketch below does. The backend reports that no ready robot is connected until the replacement firmware is configured and uploaded.
-
-The replacement sketch is in `firmware/robot_controller.ino`. Before uploading it, set `WIFI_SSID`, `WIFI_PASSWORD`, and `BACKEND_IP` to the Wi-Fi credentials and LAN address of the computer running the backend. `BACKEND_IP` must be reachable by the Arduino on port `5050`. If `ROBOT_TOKEN` is configured on the backend, set the same value in the sketch. Install/select the Arduino UNO R4 WiFi board package and tune the motor and pivot PWM values for the physical robot.
+The backend returns success to the web app only after the arrival message. The project currently has no Arduino firmware source file, so the robot firmware must be updated to implement this protocol before the new movement flow will work.
 
 Configuration can be supplied with environment variables:
 
 - `API_HOST` and `API_PORT` (defaults: `127.0.0.1` and `3000`)
 - `ROBOT_TCP_HOST` and `ROBOT_TCP_PORT` (defaults: `0.0.0.0` and `5050`)
-- `ROBOT_INITIAL_HEADING` (`up`, `right`, `down`, or `left` relative to the grid; default: `up`, physical east)
-- `ROBOT_STEP_TIMEOUT_MS` (default: `120000`)
+- `ROBOT_STEP_TIMEOUT_MS` (maximum wait for the robot to reach its destination; default: `120000`)
 - `ROBOT_TOKEN` (optional; if set, the Arduino must send `READY <token>`)
 
 If a robot disconnects or misses an acknowledgement, the backend marks its position as unknown. After manually checking the robot's actual node and heading, synchronize the backend with:

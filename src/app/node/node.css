@@ -79,6 +79,10 @@ h2 {
   background: #8ca398;
 }
 
+.connection-dot-online {
+  background: #33825a;
+}
+
 .workspace {
   display: grid;
   grid-template-columns: minmax(0, 1.65fr) minmax(270px, 0.85fr);
@@ -168,11 +172,6 @@ h2 {
   text-transform: uppercase;
 }
 
-.node-on-path:not(.node-start):not(.node-destination) {
-  border-color: #9dc9aa;
-  background: #f0f8f1;
-}
-
 .node-start {
   border-color: #23734d;
   background: #e8f4ec;
@@ -183,6 +182,12 @@ h2 {
   border-color: #d0933a;
   background: #fff4df;
   color: #8a5a13;
+}
+
+.node-robot {
+  border-color: #36849d;
+  outline: 3px solid rgba(54, 132, 157, 0.24);
+  outline-offset: 2px;
 }
 
 .legend {
@@ -212,12 +217,30 @@ h2 {
   background: #d1953d;
 }
 
+.legend-dot.robot {
+  background: #36849d;
+}
+
 .instructions {
   min-height: 58px;
   margin: 22px 0;
   color: #687a70;
   font-size: 13px;
   line-height: 1.6;
+}
+
+.heading-options {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 7px;
+}
+
+.heading-option {
+  cursor: pointer;
+}
+
+.heading-option-selected {
+  outline: 2px solid #33825a;
 }
 
 .route {
